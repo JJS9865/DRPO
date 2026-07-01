@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This is a research project on **Directional Robust Policy Optimization (DRPO)** — a novel actor-critic RL algorithm that uses Q-ensemble action-gradient covariance as a directional uncertainty metric for robust actor updates. The core idea: existing methods address Q-estimation uncertainty at the value-target level (scalar pessimism), but actor updates still use isotropic metrics. DRPO formalizes a robust optimization problem in action space using the gradient covariance ellipsoid $M = \hat\Sigma + \lambda_\text{rel} q_\text{safe} I$ as both the uncertainty set and trust region.
 
-The repository currently contains only research design documents. **No code has been written yet.** Phase A implementation is the immediate next step.
+The repository contains research design documents **and working experiment code**. Phase A code is fully written and smoke-tested. Phase C online RL code is also complete.
 
 ## Research Documents
 
@@ -14,37 +14,69 @@ The repository currently contains only research design documents. **No code has 
 - `DRPO_Phase_A_Implementation.md` — Detailed implementation spec for Phase A (synthetic calibration). **This spec takes precedence over the research proposal for implementation details.**
 - `DRPO_Phase_A_Implementation_Additional_Notes.md` — Addendum to the Phase A spec (minibatch training, OOD split additions, device handling, go/no-go two-tier split). Apply these in conjunction with the main spec.
 
-## Phase A: What to Build
+## Current Status (as of 2026-07-01)
 
-Phase A is a **pure synthetic numerical experiment** — no RL environments, gym, or MuJoCo required. Dependencies: PyTorch, NumPy, SciPy.
+### What is complete
 
-### Planned file structure (`spg_phase_a/`)
+**Phase C online RL code (`td3_n/`)** — ready to run, untested at scale:
+- `td3_n/TD3_N.py` — TD3+N with DRPO actor (N=10 critics, 4 variants: drpo/norm_matched/mean_iso/td3n)
+- `td3_n/utils.py` — ReplayBuffer, compute_effective_rank, compute_pairwise_cosine
+- `td3_n/main.py` — training loop, dual CSV logging (eval + train diagnostics)
+- Example: `python td3_n/main.py --env Hopper-v5 --actor_update drpo --seed 0`
+
+**Phase A synthetic calibration code (`spg_phase_a/`)** — fully written and smoke-tested:
+- All 7 modules + runner scripts complete (see file structure below)
+- `python spg_phase_a/ground_truth.py` → PASS (max diff = 0.00e+00)
+- Smoke test (d=4, high_capacity_well_covered, N=10, seed=0) → **ALL CHECKS PASS**
+  - R_k_norm 95% CI lower bound = 1.219 > 1.0 (H1a)
+  - Coverage = 0.892 (~0.90 target, A1)
+  - Oracle pos_rate 0.999 > random 0.995 (H2 direction correct)
+  - No NaN in Sigma_hat, T; T not constant; oracle acceptance 92.5% (between 0% and 100%)
+
+### What is next (in order)
+
+1. **Run pilot** — `cd spg_phase_a && python run_pilot.py`
+   - d=8, regimes `high_capacity_well_covered` + `shared_bias`, seeds 0 and 1
+   - Sweeps k ∈ {1, 2, 2} (d//4=2). Results saved to `results/pilot/`
+   - After seeing results: fix k, τ_collapse, η for confirmatory
+
+2. **Human review of pilot results** — check intended patterns:
+   - Regime 1: R_k_norm CI lower bound > 1, coverage ~0.90
+   - Regime 3 (shared_bias): verify OOD collapse pattern (`verify_shared_bias_collapse`)
+   - Pick best k; confirm τ_collapse=0.05 or adjust
+
+3. **Run confirmatory** — `python run_confirmatory.py --k <chosen_k>`
+   - Full matrix: d ∈ {4,8,16} × 3 regimes × 5 seeds
+   - N sweep: N ∈ {5,10,20} for (d=8, high_capacity_well_covered)
+   - Results saved to `results/confirmatory/`
+
+4. **Analyze** — `python analyze_results.py`
+   - Prints alignment/coverage/gating table, core GO vs. diagnostic GO
+   - Final human decision on Phase B
+
+## Phase A: File Structure (`spg_phase_a/`)
 
 ```
-ground_truth.py       # BanditGroundTruth, closed-form Q*, g*, sanity check
-critics.py             # CriticMLP, generate_dataset, train_critic_ensemble (minibatch)
+ground_truth.py       # BanditGroundTruth, closed-form Q*, g*, test_g_star_matches_autograd
+critics.py             # CriticMLP, generate_dataset, train_critic_ensemble (minibatch 1024), verify_shared_bias_collapse
 spg_core.py            # compute_q_bar_ref, compute_spg_quantities, calibrate_beta, calibrate_beta_loo
-metrics.py             # alignment_metrics, coverage_test, gating evaluation, T-score ablation, crosstab
-synthetic_actor.py     # SimpleSyntheticActor, train_synthetic_actor
-run_pilot.py           # §7.1 pilot execution
-run_confirmatory.py    # §7.2 confirmatory execution
-analyze_results.py     # aggregation, bootstrap CI, go/no-go, plots
-results/pilot/
-results/confirmatory/
+metrics.py             # alignment_metrics, coverage_test, compute_all_gates, evaluate_gate_improvement,
+                       # eta_sensitivity_sweep, t_score_ablation, collapse_alignment_crosstab,
+                       # random_rotation_control, auto_go_no_go, summarize_go_no_go
+synthetic_actor.py     # SimpleSyntheticActor, train_synthetic_actor (online EMA loop)
+run_pilot.py           # §7.1 pilot (d=8, 2 seeds, k sweep)
+run_confirmatory.py    # §7.2 confirmatory (full matrix; accepts --k, --tau_collapse, --eta flags)
+analyze_results.py     # load JSONs → aggregate → print table → core GO / diagnostic GO
+results/pilot/         # JSON outputs from run_pilot.py
+results/confirmatory/  # JSON outputs from run_confirmatory.py
 ```
 
-### Mandated implementation order
+### Implementation notes / deviations from spec
 
-1. `ground_truth.py` + `test_g_star_matches_autograd()` — **must pass before proceeding**
-2. `critics.py` skeleton, train one ensemble at d=8 regime `high_capacity_well_covered`
-3. `spg_core.py` (`compute_q_bar_ref`, `compute_spg_quantities`)
-4. `metrics.py` alignment + coverage functions
-5. `calibrate_beta` + `calibrate_beta_loo`
-6. Gate comparison logic + `evaluate_gate_improvement`
-7. `synthetic_actor.py`
-8. **Smoke test** (d=4, `high_capacity_well_covered`, N=10, seed=0) — must pass all checks listed in Additional Notes §7 before running pilot
-9. Pilot (d=8, 2 seeds) → report results → confirm k/η/τ_collapse
-10. Confirmatory full matrix
+- `run_pilot.py` sweeps k ∈ {1, 2, d//4} within the same run (d=8 → k ∈ {1,2,2}; effectively k ∈ {1,2})
+- Confirmatory takes `--k`, `--eta`, `--tau_collapse` as CLI flags so pilot findings flow through without editing code
+- `analyze_results.py` handles both pilot and confirmatory output directories
+- `USE_ACTION_CLIPPING = False` is defined in both `metrics.py` and `synthetic_actor.py` (spec §0.1)
 
 ## Core Algorithm (DRPO)
 
